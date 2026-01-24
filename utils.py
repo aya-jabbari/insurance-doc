@@ -1,6 +1,11 @@
 """
-utils.py - Validateurs et utilitaires pour Smart Assurance Validator
-Support Maroc + France
+utils.py - Validateurs et utilitaires (MAROC focus) pour Life Savings / Succession Document Validator
+
+Objectifs:
+- Validation formats (CIN, dates, RIB, IBAN)
+- Extraction candidats depuis texte OCR
+- Fuzzy matching noms / identités entre documents
+- Scoring de risque (IMPORTANT: l'IA ne rejette jamais, score = aide à décision)
 """
 
 import re
@@ -8,7 +13,35 @@ from difflib import SequenceMatcher
 from datetime import datetime
 
 
-# ============ VALIDATEURS DE FORMAT ============
+# =========================
+# Helpers (normalisation)
+# =========================
+
+def _strip_spaces(s: str) -> str:
+    return re.sub(r"\s+", "", (s or ""))
+
+def normalize_name(s: str) -> str:
+    """
+    Normalisation simple pour matching: minuscules, suppression accents courants, suppression espaces.
+    """
+    s = (s or "").lower().strip()
+    replacements = {
+        "é": "e", "è": "e", "ê": "e",
+        "à": "a", "â": "a",
+        "ù": "u", "û": "u",
+        "ô": "o", "ö": "o",
+        "ç": "c", "î": "i", "ï": "i",
+        "’": "", "'": "",
+        " ": ""
+    }
+    for old, new in replacements.items():
+        s = s.replace(old, new)
+    return s
+
+
+# =========================
+# VALIDATEURS DE FORMAT
+# =========================
 
 def validate_iban(iban_str: str) -> tuple:
     """
@@ -18,216 +51,216 @@ def validate_iban(iban_str: str) -> tuple:
     """
     if not iban_str:
         return False, "IBAN vide"
-    
-    iban = iban_str.replace(" ", "").upper()
-    
+
+    iban = _strip_spaces(iban_str).upper()
+
     # Format IBAN: 2 lettres pays + 2 chiffres clé + jusqu'à 30 caractères
     if not re.match(r"^[A-Z]{2}[0-9]{2}[A-Z0-9]{1,30}$", iban):
         return False, f"Format IBAN invalide : {iban}"
-    
+
     # Checksum IBAN (ISO 7064 mod 97)
     try:
-        # Déplacer les 4 premiers caractères à la fin
         rearranged = iban[4:] + iban[:4]
-        # Remplacer lettres par chiffres (A=10, B=11, ..., Z=35)
         numeric = ""
         for char in rearranged:
             if char.isdigit():
                 numeric += char
             else:
-                numeric += str(ord(char) - ord('A') + 10)
-        
-        # Vérifier que mod 97 = 1
+                numeric += str(ord(char) - ord("A") + 10)
+
         if int(numeric) % 97 == 1:
             return True, "IBAN valide"
-        else:
-            return False, "Checksum IBAN invalide"
+        return False, "Checksum IBAN invalide"
     except Exception as e:
         return False, f"Erreur vérification IBAN : {str(e)}"
 
 
+def validate_rib_morocco(rib_str: str) -> tuple:
+    """
+    Validation "safe" d'un RIB Maroc (format affiché variable).
+    On ne fait pas un contrôle bancaire complet, mais on filtre les formats absurdes.
+
+    Approche:
+    - On extrait les chiffres uniquement
+    - On accepte un intervalle de longueur plausible (souvent 24 à 30+ selon affichage)
+    Retourne : (is_valid, message)
+    """
+    if not rib_str:
+        return False, "RIB vide"
+
+    raw = (rib_str or "").upper()
+    digits = re.sub(r"\D", "", raw)
+
+    # Trop court => invalide
+    if len(digits) < 20:
+        return False, "RIB trop court (format improbable)."
+
+    # Trop long => suspect
+    if len(digits) > 34:
+        return False, "RIB trop long (suspect)."
+
+    return True, "RIB format plausible."
+
+
 def validate_cin_morocco(cin_str: str) -> tuple:
     """
-    Vérifie format CIN Maroc : 7 chiffres + 1-2 lettres
+    CIN Maroc (approx):
+    - Beaucoup de documents affichent 7-8 chiffres + 0-2 lettres
     Exemple : 1234567AB ou 1234567A
+    Retourne : (is_valid, message)
     """
     if not cin_str:
         return False, "CIN vide"
-    
-    cin = cin_str.strip().upper()
-    
-    # Pattern : 7-8 chiffres + 1-2 lettres (optionnel le dernier)
+
+    cin = _strip_spaces(cin_str).upper()
+
+    # Pattern : 7-8 chiffres + 0-2 lettres
     if re.match(r"^[0-9]{7,8}[A-Z]{0,2}$", cin):
         return True, "CIN Maroc valide"
-    else:
-        return False, f"Format CIN Maroc invalide : {cin} (attendu: 7-8 chiffres + lettres)"
 
-
-def validate_cin_france(cin_str: str) -> tuple:
-    """
-    Vérifie format numéro de pièce France : 13-15 chiffres (CNIS)
-    ou format passeport
-    """
-    if not cin_str:
-        return False, "Pièce d'identité vide"
-    
-    cin = cin_str.replace(" ", "")
-    
-    if re.match(r"^[0-9]{13,15}$", cin):
-        return True, "Pièce d'identité France valide"
-    elif re.match(r"^[0-9]{9}[A-Z]{2}[0-9]{2}$", cin):  # Passeport pattern
-        return True, "Passeport France valide"
-    else:
-        return False, f"Format pièce d'identité France invalide : {cin}"
+    return False, f"Format CIN Maroc invalide : {cin} (attendu: 7-8 chiffres + 0-2 lettres)"
 
 
 def validate_date_format(date_str: str) -> tuple:
     """
-    Vérifie qu'une date est au format JJ/MM/AAAA ou JJ-MM-AAAA
-    Retourne : (is_valid, formatted_date)
+    Vérifie qu'une date est au format JJ/MM/AAAA, JJ-MM-AAAA ou YYYY-MM-DD.
+    Retourne : (is_valid, formatted_date_dd/mm/yyyy | message)
     """
     if not date_str:
         return False, "Date vide"
-    
+
     date_str = date_str.strip()
-    
-    for fmt in ["%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"]:
+
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
         try:
             parsed = datetime.strptime(date_str, fmt)
-            formatted = parsed.strftime("%d/%m/%Y")
-            return True, formatted
+            return True, parsed.strftime("%d/%m/%Y")
         except ValueError:
             continue
-    
+
     return False, f"Format date invalide : {date_str} (attendu: JJ/MM/AAAA)"
 
 
 def validate_dates_coherence(start_date_str: str, end_date_str: str) -> tuple:
     """
-    Vérifie que date_début < date_fin
+    Vérifie que date_début < date_fin.
     Retourne : (is_coherent, message)
     """
     is_valid_start, formatted_start = validate_date_format(start_date_str)
     is_valid_end, formatted_end = validate_date_format(end_date_str)
-    
+
     if not is_valid_start:
         return False, f"Date début invalide : {start_date_str}"
     if not is_valid_end:
         return False, f"Date fin invalide : {end_date_str}"
-    
+
     try:
         start = datetime.strptime(formatted_start, "%d/%m/%Y")
         end = datetime.strptime(formatted_end, "%d/%m/%Y")
-        
         if start < end:
             return True, "Dates cohérentes"
-        else:
-            return False, f"Incohérence : date_début ({formatted_start}) >= date_fin ({formatted_end})"
+        return False, f"Incohérence : date_début ({formatted_start}) >= date_fin ({formatted_end})"
     except Exception as e:
         return False, f"Erreur comparaison dates : {str(e)}"
 
 
-# ============ MATCHING & FUZZY ============
+# =================================
+# MATCHING & FUZZY (identité)
+# =================================
 
 def fuzzy_match_name(name1: str, name2: str, threshold: float = 0.8) -> tuple:
     """
-    Compare 2 noms avec tolérance (fuzzy matching)
+    Compare 2 noms avec tolérance (fuzzy matching).
     Retourne : (match, score_0_to_1)
     """
     if not name1 or not name2:
         return False, 0.0
-    
-    # Normaliser : minuscule, supprimer accents/espaces
-    def normalize(s):
-        s = s.lower().strip()
-        # Supprimer accents simples
-        replacements = {
-            'é': 'e', 'è': 'e', 'ê': 'e',
-            'à': 'a', 'â': 'a',
-            'ù': 'u', 'û': 'u',
-            'ô': 'o', 'ö': 'o',
-            'ç': 'c', 'î': 'i',
-            ' ': ''
-        }
-        for old, new in replacements.items():
-            s = s.replace(old, new)
-        return s
-    
-    n1 = normalize(name1)
-    n2 = normalize(name2)
-    
+
+    n1 = normalize_name(name1)
+    n2 = normalize_name(name2)
+
     score = SequenceMatcher(None, n1, n2).ratio()
-    match = score >= threshold
-    
-    return match, score
+    return (score >= threshold), score
 
 
-def match_identity_across_docs(doc1_name: str, doc1_cin: str, 
-                                doc2_name: str, doc2_cin: str) -> dict:
+def match_identity_across_docs(doc1_name: str, doc1_cin: str,
+                               doc2_name: str, doc2_cin: str) -> dict:
     """
-    Matche identité entre 2 documents (ex: CIN vs Contrat)
-    Retourne : {
-        'name_match': bool,
-        'name_score': float,
-        'cin_exact_match': bool,
-        'overall_match': bool,
-        'details': str
-    }
+    Matche identité entre 2 documents (ex: CIN vs Contrat).
+    Stratégie:
+    - CIN exact match => très fort
+    - Sinon fuzzy match sur noms
     """
     name_match, name_score = fuzzy_match_name(doc1_name, doc2_name, threshold=0.75)
-    cin_exact = (doc1_cin.strip().upper() == doc2_cin.strip().upper()) if doc1_cin and doc2_cin else False
-    
-    overall = (name_match and name_score > 0.85) or cin_exact
-    
+
+    c1 = _strip_spaces(doc1_cin).upper() if doc1_cin else ""
+    c2 = _strip_spaces(doc2_cin).upper() if doc2_cin else ""
+    cin_exact = bool(c1 and c2 and c1 == c2)
+
+    overall = cin_exact or (name_match and name_score > 0.85)
     details = f"Nom: {name_score:.2%}, CIN: {'✓' if cin_exact else '✗'}"
-    
+
     return {
-        'name_match': name_match,
-        'name_score': name_score,
-        'cin_exact_match': cin_exact,
-        'overall_match': overall,
-        'details': details
+        "name_match": bool(name_match),
+        "name_score": float(name_score),
+        "cin_exact_match": bool(cin_exact),
+        "overall_match": bool(overall),
+        "details": details
     }
 
 
-# ============ PARSING ============
+# =========================
+# EXTRACTION depuis texte
+# =========================
 
 def extract_iban_from_text(text: str) -> list:
     """
-    Extrait tous les IBAN potentiels du texte
-    Pattern : 2 lettres + 2 chiffres + alphanumérique
+    Extrait des IBAN potentiels du texte.
+    Pattern : 2 lettres + 2 chiffres + alphanumérique.
     """
-    pattern = r"[A-Z]{2}[0-9]{2}[A-Z0-9]{1,30}"
-    ibans = re.findall(pattern, text.replace(" ", ""))
-    return list(set(ibans))  # Déduplicate
+    cleaned = _strip_spaces(text).upper()
+    pattern = r"[A-Z]{2}[0-9]{2}[A-Z0-9]{10,30}"
+    ibans = re.findall(pattern, cleaned)
+    return list(set(ibans))
 
 
 def extract_rib_from_text(text: str) -> list:
     """
-    Extrait tous les RIB potentiels du texte (France)
-    RIB = 5 chiffres (banque) + 5 (guichet) + 11 (compte) + 2 (clé) = 23 chiffres
+    Extrait des RIB potentiels.
+    - France: souvent 23 chiffres
+    - Maroc: affichage variable -> on récupère des blocs de chiffres longs
     """
-    pattern = r"\b[0-9]{23}\b"
-    ribs = re.findall(pattern, text)
-    return list(set(ribs))
+    raw = text or ""
+
+    # France classic: 23 digits
+    ribs_fr = re.findall(r"\b[0-9]{23}\b", raw)
+
+    # Generic long digit blocks (Morocco or formatted)
+    digits = re.sub(r"\D", " ", raw)
+    candidates = re.findall(r"\b[0-9]{20,34}\b", digits)
+
+    return list(set(ribs_fr + candidates))
 
 
 def extract_cin_candidates(text: str, country: str = "MAROC") -> list:
     """
-    Extrait candidats CIN/pièce d'identité du texte
+    Extrait candidats CIN/pièce d'identité du texte.
     """
+    cleaned = (text or "").upper()
+
     if country.upper() == "MAROC":
-        # CIN Maroc: 7-8 chiffres + 0-2 lettres
         pattern = r"\b[0-9]{7,8}[A-Z]{0,2}\b"
-    else:
-        # France: 13-15 chiffres ou passeport
-        pattern = r"\b[0-9]{13,15}\b|[0-9]{9}[A-Z]{2}[0-9]{2}"
-    
-    candidates = re.findall(pattern, text)
+        candidates = re.findall(pattern, cleaned)
+        return list(set(candidates))
+
+    # fallback generic: numbers 13-15 digits or passport like pattern
+    candidates = re.findall(r"\b[0-9]{13,15}\b|[0-9]{9}[A-Z]{2}[0-9]{2}", cleaned)
     return list(set(candidates))
 
 
-# ============ SCORE & RISK ============
+# =========================
+# SCORE & RISK (aide décision)
+# =========================
 
 def calculate_document_risk_score(
     has_valid_format: bool,
@@ -236,50 +269,48 @@ def calculate_document_risk_score(
     format_errors: int = 0
 ) -> dict:
     """
-    Calcule score de risque détaillé pour 1 document
+    Calcule score de risque détaillé pour 1 document.
+    IMPORTANT: Ce score ne fait pas un rejet automatique, il guide le tri (ACCEPT vs REVIEW).
     Retourne : {
-        'risk_score': 0-100 (100 = sûr, 0 = rejeter),
+        'risk_score': 0-100 (100 = très sûr),
         'breakdown': dict,
         'recommendation': str
     }
     """
     score = 100
     breakdown = {}
-    
-    # Format valide : +20 pts
+
+    # Format
     if has_valid_format:
-        breakdown['format_valid'] = 20
+        breakdown["format_valid"] = 20
     else:
         score -= 30
-        breakdown['format_invalid'] = -30
-    
-    # Fraude suspecte : -40 pts
+        breakdown["format_invalid"] = -30
+
+    # Tampering signal
     if has_tampering:
         score -= 40
-        breakdown['tampering_detected'] = -40
-    
-    # Confiance OCR : ajuster par [-10, +10] basé sur confiance
-    ocr_adjustment = int((ocr_confidence - 0.7) * 50)  # [-10, 30]
+        breakdown["tampering_detected"] = -40
+
+    # OCR confidence adjustment
+    ocr_adjustment = int((ocr_confidence - 0.7) * 50)  # [-10, +30]
     score += ocr_adjustment
-    breakdown['ocr_confidence_adjustment'] = ocr_adjustment
-    
-    # Erreurs de format : -5 par erreur
+    breakdown["ocr_confidence_adjustment"] = ocr_adjustment
+
+    # Format errors penalty
     score -= (format_errors * 5)
-    breakdown['format_errors'] = -format_errors * 5
-    
-    # Clamper entre 0 et 100
+    breakdown["format_errors"] = -format_errors * 5
+
     final_score = max(0, min(100, score))
-    
-    # Recommandation
+
+    # Recommendation aligned with "no auto-reject"
     if final_score >= 90:
-        rec = "AUTO-ACCEPTÉ (Confiance haute)"
-    elif final_score >= 70:
-        rec = "RÉVISION HUMAINE (Confiance moyenne)"
+        rec = "AUTO-ACCEPT (confiance haute)"
     else:
-        rec = "REJETER (Confiance basse)"
-    
+        rec = "HUMAN REVIEW (à vérifier)"
+
     return {
-        'risk_score': final_score,
-        'breakdown': breakdown,
-        'recommendation': rec
+        "risk_score": final_score,
+        "breakdown": breakdown,
+        "recommendation": rec
     }
